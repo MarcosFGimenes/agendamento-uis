@@ -1,31 +1,12 @@
 'use client';
 
 import { createContext, useContext, useState, ReactNode, useEffect } from 'react';
-import { doc, getDoc, runTransaction } from 'firebase/firestore';
-import { getDb } from '../lib/firebase';
-
-const SESSION_KEY = 'uis-auth-user';
-const CREDENTIALS_PATH = ['configuracoes1', 'autenticacao1'] as const;
-
-type Credentials = {
-  username: string;
-  salt: string;
-  passwordHash: string;
-};
-
-type CredentialStatus = 'checking' | 'unconfigured' | 'configured' | 'error';
-
-const hashPassword = async (password: string, salt: string) => {
-  const data = new TextEncoder().encode(`${salt}:${password}`);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-};
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type Auth } from 'firebase/auth';
+import { getAuthInstance } from '../lib/firebase';
 
 type AuthContextType = {
   user: string | null;
-  credentialStatus: CredentialStatus;
-  login: (username: string, password: string) => Promise<void>;
-  setupCredentials: (username: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   loading: boolean;
 };
@@ -35,74 +16,42 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [credentialStatus, setCredentialStatus] = useState<CredentialStatus>('checking');
+  const [authClient, setAuthClient] = useState<Auth | null>(null);
 
   useEffect(() => {
-    const initializeAuth = async () => {
-      try {
-        const credentialsSnapshot = await getDoc(doc(getDb(), ...CREDENTIALS_PATH));
-        if (credentialsSnapshot.exists()) {
-          setCredentialStatus('configured');
-          setUser(sessionStorage.getItem(SESSION_KEY));
-        } else {
-          sessionStorage.removeItem(SESSION_KEY);
-          setCredentialStatus('unconfigured');
-        }
-      } catch (error) {
-        console.error('Não foi possível consultar as credenciais no Firestore.', error);
-        setCredentialStatus('error');
-      } finally {
-        setLoading(false);
-      }
-    };
+    try {
+      const instance = getAuthInstance();
+      setAuthClient(instance);
 
-    void initializeAuth();
+      const unsubscribe = onAuthStateChanged(instance, (firebaseUser) => {
+        setUser(firebaseUser ? firebaseUser.email : null);
+        setLoading(false);
+      });
+
+      return () => unsubscribe();
+    } catch (error) {
+      console.error('Firebase não configurado corretamente.', error);
+      setLoading(false);
+      return undefined;
+    }
   }, []);
 
-  const login = async (username: string, password: string) => {
-    const credentialsSnapshot = await getDoc(doc(getDb(), ...CREDENTIALS_PATH));
-    const credentials = credentialsSnapshot.data() as Credentials | undefined;
-
-    if (!credentials || credentials.username !== username) {
-      throw new Error('Credenciais inválidas.');
+  const login = async (email: string, password: string) => {
+    if (!authClient) {
+      throw new Error('Firebase Auth não está disponível. Verifique a configuração.');
     }
-
-    const passwordHash = await hashPassword(password, credentials.salt);
-    if (passwordHash !== credentials.passwordHash) {
-      throw new Error('Credenciais inválidas.');
-    }
-
-    sessionStorage.setItem(SESSION_KEY, credentials.username);
-    setUser(credentials.username);
-  };
-
-  const setupCredentials = async (username: string, password: string) => {
-    const db = getDb();
-    const credentialsRef = doc(db, ...CREDENTIALS_PATH);
-    const salt = crypto.randomUUID();
-    const passwordHash = await hashPassword(password, salt);
-
-    await runTransaction(db, async (transaction) => {
-      const snapshot = await transaction.get(credentialsRef);
-      if (snapshot.exists()) {
-        throw new Error('As credenciais já foram cadastradas.');
-      }
-
-      transaction.set(credentialsRef, { username, salt, passwordHash } satisfies Credentials);
-    });
-
-    setCredentialStatus('configured');
-    sessionStorage.setItem(SESSION_KEY, username);
-    setUser(username);
+    await signInWithEmailAndPassword(authClient, email, password);
   };
 
   const logout = async () => {
-    sessionStorage.removeItem(SESSION_KEY);
-    setUser(null);
+    if (!authClient) {
+      throw new Error('Firebase Auth não está disponível. Verifique a configuração.');
+    }
+    await signOut(authClient);
   };
 
   return (
-    <AuthContext.Provider value={{ user, credentialStatus, login, setupCredentials, logout, loading }}>
+    <AuthContext.Provider value={{ user, login, logout, loading }}>
       {children}
     </AuthContext.Provider>
   );
